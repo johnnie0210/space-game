@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>스페이스 인베이더</title>
+<style>
+  * { margin: 0; padding: 0; }
+  body { display: flex; justify-content: center; align-items: center; height: 100vh; background: #111; }
+  #canvas { border: 1px solid #333; }
+</style>
+</head>
+<body>
+<canvas id="canvas" width="600" height="600"></canvas>
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+
+const SHIP_W = 40, SHIP_H = 20;
+const SHIP_Y = 600 - SHIP_H - 10;
+const PLAYER_SPEED = 8;
+
+const BULLET_W = 4, BULLET_H = 10, PLAYER_BULLET_SPEED = 7;
+
+const ENEMY_W = 30, ENEMY_H = 20, ENEMY_COLS = 5, ENEMY_ROWS = 3;
+const ENEMY_GAP_X = 20, ENEMY_GAP_Y = 15;
+const ENEMY_START_X = 50, ENEMY_START_Y = 40;
+const ENEMY_BULLET_W = 4, ENEMY_BULLET_H = 10, ENEMY_BULLET_SPEED = 2.5;
+const MAX_STAGE = 10;
+const MAX_ENEMY_BULLETS = 4;
+
+const ENEMY_EMOJIS = ['\u{1F47E}', '\u{1F47E}', '\u{1F419}', '\u{1F419}', '\u{1F480}', '\u{1F480}', '\u{1F479}', '\u{1F479}', '\u{1F432}', '\u{1F432}'];
+
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+function playShoot() {
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'square';
+  osc.frequency.setValueAtTime(880, audioCtx.currentTime);
+  osc.frequency.exponentialRampToValueAtTime(440, audioCtx.currentTime + 0.1);
+  gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.1);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.1);
+}
+
+function playExplosion() {
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'sawtooth';
+  osc.frequency.setValueAtTime(200, audioCtx.currentTime);
+  osc.frequency.exponentialRampToValueAtTime(50, audioCtx.currentTime + 0.2);
+  gain.gain.setValueAtTime(0.4, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.2);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.2);
+}
+
+function playStageClear() {
+  const t = audioCtx.currentTime;
+  [523, 659, 784, 1047].forEach((freq, i) => {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(freq, t + i * 0.12);
+    gain.gain.setValueAtTime(0.25, t + i * 0.12);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + i * 0.12 + 0.15);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(t + i * 0.12);
+    osc.stop(t + i * 0.12 + 0.15);
+  });
+}
+
+function playHit() {
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(120, audioCtx.currentTime);
+  osc.frequency.exponentialRampToValueAtTime(40, audioCtx.currentTime + 0.3);
+  gain.gain.setValueAtTime(0.5, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.3);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.3);
+}
+
+let shipX, bullets, shootCooldown, enemies, enemyDir, enemyBullets;
+let score, life, stage, gameState, stageClearTimer;
+
+function getEnemySpeed() {
+  return 2 * Math.pow(1.15, stage - 1);
+}
+
+function getEnemyShootChance() {
+  if (stage < 3) return 0;
+  return (0.005 + (stage - 3) * 0.003) / 3;
+}
+
+function resetStage() {
+  bullets = [];
+  enemyBullets = [];
+  shootCooldown = 0;
+  enemies = [];
+  enemyDir = 1;
+  for (let r = 0; r < ENEMY_ROWS; r++) {
+    for (let c = 0; c < ENEMY_COLS; c++) {
+      enemies.push({
+        x: ENEMY_START_X + c * (ENEMY_W + ENEMY_GAP_X),
+        y: ENEMY_START_Y + r * (ENEMY_H + ENEMY_GAP_Y),
+        alive: true
+      });
+    }
+  }
+}
+
+function init() {
+  shipX = (canvas.width - SHIP_W) / 2;
+  score = 0;
+  life = 3;
+  stage = 1;
+  gameState = 'playing';
+  stageClearTimer = 0;
+  resetStage();
+}
+init();
+
+function nextStage() {
+  stage++;
+  gameState = 'stageclear';
+  stageClearTimer = 120;
+  playStageClear();
+}
+
+const keys = {};
+document.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space') e.preventDefault();
+  if (e.code === 'KeyR' && gameState !== 'playing') init();
+});
+document.addEventListener('keyup', e => { keys[e.code] = false; });
+
+function update() {
+  if (gameState === 'stageclear') {
+    stageClearTimer--;
+    if (stageClearTimer <= 0) {
+      resetStage();
+      gameState = 'playing';
+    }
+    return;
+  }
+
+  if (gameState !== 'playing') return;
+
+  if (keys['ArrowLeft'])  shipX = Math.max(0, shipX - PLAYER_SPEED);
+  if (keys['ArrowRight']) shipX = Math.min(canvas.width - SHIP_W, shipX + PLAYER_SPEED);
+
+  if (shootCooldown > 0) shootCooldown--;
+  if (keys['Space'] && shootCooldown === 0) {
+    bullets.push({ x: shipX + SHIP_W / 2 - BULLET_W / 2, y: SHIP_Y });
+    shootCooldown = 15;
+    playShoot();
+  }
+
+  for (let b of bullets) b.y -= PLAYER_BULLET_SPEED;
+  bullets = bullets.filter(b => b.y + BULLET_H > 0);
+
+  const eSpeed = getEnemySpeed();
+  let hitEdge = false;
+  for (let e of enemies) {
+    if (!e.alive) continue;
+    e.x += enemyDir * eSpeed;
+    if (e.x <= 0 || e.x + ENEMY_W >= canvas.width) hitEdge = true;
+  }
+  if (hitEdge) {
+    enemyDir *= -1;
+    for (let e of enemies) {
+      if (e.alive) e.y += ENEMY_H;
+    }
+  }
+
+  const shootChance = getEnemyShootChance();
+  if (shootChance > 0 && enemyBullets.length < MAX_ENEMY_BULLETS) {
+    for (let e of enemies) {
+      if (!e.alive) continue;
+      if (enemyBullets.length >= MAX_ENEMY_BULLETS) break;
+      if (Math.random() < shootChance) {
+        enemyBullets.push({
+          x: e.x + ENEMY_W / 2 - ENEMY_BULLET_W / 2,
+          y: e.y + ENEMY_H
+        });
+      }
+    }
+  }
+
+  for (let b of enemyBullets) b.y += ENEMY_BULLET_SPEED;
+  enemyBullets = enemyBullets.filter(b => b.y < canvas.height);
+
+  for (let b of enemyBullets) {
+    if (b.x < shipX + SHIP_W && b.x + ENEMY_BULLET_W > shipX &&
+        b.y < SHIP_Y + SHIP_H && b.y + ENEMY_BULLET_H > SHIP_Y) {
+      b.y = canvas.height;
+      life--;
+      playHit();
+      if (life <= 0) {
+        gameState = 'gameover';
+        return;
+      }
+    }
+  }
+
+  for (let e of enemies) {
+    if (!e.alive) continue;
+    if (e.y + ENEMY_H >= SHIP_Y) {
+      gameState = 'gameover';
+      return;
+    }
+  }
+
+  for (let b of bullets) {
+    for (let e of enemies) {
+      if (!e.alive) continue;
+      if (b.x < e.x + ENEMY_W && b.x + BULLET_W > e.x &&
+          b.y < e.y + ENEMY_H && b.y + BULLET_H > e.y) {
+        e.alive = false;
+        b.y = -BULLET_H;
+        score += 100;
+        playExplosion();
+      }
+    }
+  }
+
+  if (enemies.every(e => !e.alive)) {
+    if (stage >= MAX_STAGE) {
+      gameState = 'allclear';
+    } else {
+      nextStage();
+    }
+  }
+}
+
+function draw() {
+  const bgR = Math.floor(stage * 5);
+  const bgB = Math.floor(stage * 3);
+  ctx.fillStyle = `rgb(${bgR}, 0, ${bgB})`;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.font = '28px serif';
+  ctx.fillText('\u{1F680}', shipX - 3, SHIP_Y + 18);
+
+  ctx.fillStyle = '#ff0';
+  for (let b of bullets) ctx.fillRect(b.x, b.y, BULLET_W, BULLET_H);
+
+  ctx.fillStyle = '#f44';
+  for (let b of enemyBullets) ctx.fillRect(b.x, b.y, ENEMY_BULLET_W, ENEMY_BULLET_H);
+
+  const enemyEmoji = ENEMY_EMOJIS[stage - 1] || '\u{1F47E}';
+  ctx.font = '24px serif';
+  for (let e of enemies) {
+    if (e.alive) ctx.fillText(enemyEmoji, e.x - 2, e.y + 17);
+  }
+
+  ctx.fillStyle = '#fff';
+  ctx.font = '20px monospace';
+  ctx.fillText('Score: ' + score, 10, 30);
+  ctx.fillText('Stage: ' + stage + ' / ' + MAX_STAGE, canvas.width - 170, 30);
+
+  ctx.fillStyle = '#f55';
+  ctx.fillText('Life: ' + '\u2764'.repeat(life), 10, 55);
+
+  if (gameState === 'stageclear') {
+    ctx.fillStyle = '#0ff';
+    ctx.font = 'bold 48px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('STAGE CLEAR!', canvas.width / 2, canvas.height / 2);
+    ctx.textAlign = 'left';
+  }
+
+  if (gameState === 'gameover') {
+    ctx.fillStyle = '#f00';
+    ctx.font = 'bold 48px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('GAME OVER', canvas.width / 2, canvas.height / 2);
+    ctx.font = '20px monospace';
+    ctx.fillText('R키를 눌러 다시 시작', canvas.width / 2, canvas.height / 2 + 40);
+    ctx.textAlign = 'left';
+  }
+
+  if (gameState === 'allclear') {
+    ctx.fillStyle = '#ff0';
+    ctx.font = 'bold 36px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('ALL STAGES CLEAR!', canvas.width / 2, canvas.height / 2 - 20);
+    ctx.fillText('YOU ARE THE HERO!', canvas.width / 2, canvas.height / 2 + 30);
+    ctx.font = '20px monospace';
+    ctx.fillStyle = '#fff';
+    ctx.fillText('R키를 눌러 다시 시작', canvas.width / 2, canvas.height / 2 + 70);
+    ctx.textAlign = 'left';
+  }
+}
+
+function gameLoop() {
+  update();
+  draw();
+  requestAnimationFrame(gameLoop);
+}
+
+gameLoop();
+</script>
+</body>
+</html>
